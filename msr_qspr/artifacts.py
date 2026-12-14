@@ -20,6 +20,7 @@ STAGE_DIRECTORIES = {
     'characterization': 'characterization', 'comparison': 'comparison', 'final_model': 'final_model',
     'interpretation': 'interpretation', 'reliability': 'reliability',
     'y_randomization': 'y_randomization', 'holdout': 'holdout', 'screening': 'screening',
+    'exploratory_lser': 'exploratory_lser',
 }
 WORKSPACE_DIRECTORIES = {
     'runs': 'comparison', 'descriptor_cache': 'descriptor_cache',
@@ -76,8 +77,8 @@ def bundle_directory(artifacts=None):
 def software_signature(stage):
     """Explicit transitive scientific dependencies for one execution stage."""
     optional = {}
-    if stage in {'interpretation', 'holdout'}:
-        for name in ('shap', 'numba', 'llvmlite'):
+    if stage in {'interpretation', 'holdout', 'exploratory_lser'}:
+        for name in (('torch',) if stage == 'exploratory_lser' else ('shap', 'numba', 'llvmlite')):
             try:
                 optional[name] = importlib.metadata.version(name)
             except importlib.metadata.PackageNotFoundError:

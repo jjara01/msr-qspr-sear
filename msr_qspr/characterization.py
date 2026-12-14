@@ -274,7 +274,7 @@ def _generate_figures(df, properties, directory):
     fig, axes = plt.subplots(1, 3, figsize=(14, 5.8), gridspec_kw={"width_ratios": [1, 1, 1.5]})
     for ax, col, grouping, label, title in zip(
             axes[:2], ["log10_CMC", "log10_WaterSolubility"], ["SurfactantType", "ContaminantType"],
-            [r"$\log_{10}[\mathrm{CMC}/(\mathrm{mol\,L^{-1}})]$", r"$\log_{10}[S_\mathrm{w}/(\mathrm{g\,L^{-1}})]$"],
+            [r"$\log_{10}[\mathrm{CMC}/(\mathrm{mol\,L^{-1}})]$", r"$\log_{10}[S_\mathrm{cont}/(\mathrm{g\,L^{-1}})]$"],
             ["(a) CMC by surfactant class", "(b) Solubility by contaminant class"]):
         groups = sorted(df.groupby(grouping).groups.items(), key=lambda item: -len(item[1]))
         styles = ("-", "--", ":", "-.", (0, (5, 1.5)), (0, (3, 1, 1, 1, 1, 1)))
@@ -285,7 +285,7 @@ def _generate_figures(df, properties, directory):
         ax.legend(loc="upper left", fontsize=8, frameon=True)
     selected = properties[["log10_CMC", "log10_WaterSolubility", "active_MolWt", "contaminant_MolWt"]].copy()
     selected["log10_MSR"] = df.log10_MSR
-    labels = [r"$\log_{10}\,$CMC", r"$\log_{10}\,S_\mathrm{w}$", "Active graph MW", "Contaminant MW",
+    labels = [r"$\log_{10}\,$CMC", r"$\log_{10}\,S_\mathrm{cont}$", "Active graph MW", "Contaminant MW",
               r"$\log_{10}\,$MSR"]
     sns.heatmap(selected.corr(method="spearman"), vmin=-1, vmax=1, cmap="vlag", center=0, annot=True,
                 fmt=".2f", xticklabels=labels, yticklabels=labels, ax=axes[2], cbar=False,

@@ -56,9 +56,10 @@ def set_plot_style() -> None:
             "mathtext.fontset": "dejavusans",   # o "dejavusans"
             "mathtext.default": "regular",
 
-            # PDF/PS font embedding
-            "pdf.fonttype": 42,
-            "ps.fonttype": 42,
+            # PDF/PS font embedding. Type 3 embeds the same glyph outlines; Type 42 would
+            # store CFF-based OpenType fonts such as Nimbus Sans as invalid TrueType programs.
+            "pdf.fonttype": 3,
+            "ps.fonttype": 3,
 
             # Axes and lines
             "axes.labelpad": 10,
@@ -134,7 +135,7 @@ FEATURE_LABELS = {
     "Surf_MW": "Surfactant MW", "Surf_SLogP": "Surfactant SLogP", "Surf_TopoPSA": "Surfactant TPSA",
     "Abraham_E": "Abraham E", "Abraham_S": "Abraham S", "Abraham_A": "Abraham A",
     "Abraham_B": "Abraham B", "Abraham_V": "Abraham V",
-    "CMC": r"$\log_{10}\,$CMC", "WaterSolubility": r"$\log_{10}\,S_\mathrm{w}$",
+    "CMC": r"$\log_{10}\,$CMC", "WaterSolubility": r"$\log_{10}\,S_\mathrm{cont}$",
 }
 # Marker per representation group, so groups stay distinguishable in greyscale.
 GROUP_MARKERS = {"Reference properties": "s", "Ranked descriptors": "D", "Compact panel": "^",
@@ -165,7 +166,7 @@ def legend_above(ax_or_fig, handles=None, ncol=None, **kwargs):
 
 
 def save_figure(fig, directory, name):
-    """Write PDF (embedded TrueType fonts) and 300-dpi PNG versions; return both paths."""
+    """Write PDF (embedded Type 3 fonts) and 300-dpi PNG versions; return both paths."""
     from pathlib import Path
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -228,8 +229,7 @@ def plot_msr_classes(df: pd.DataFrame, *, column=None):
         ax.set_xticks(range(len(order)), [fill(class_label(str(c)), 14) + f"\n(n = {counts[c]})" for c in order],
                       fontsize=9)
         label = "Contaminant class" if column == "ContaminantType" else "Surfactant class"
-        ax.set(xlabel="", ylabel=LOG_LABEL if i == 0 else "", ylim=(lower - margin, upper + margin),
-               title=(f"({chr(97 + i)}) " if len(columns) > 1 else "") + label)
+        ax.set(xlabel="", ylabel=LOG_LABEL if i == 0 else "", ylim=(lower - margin, upper + margin), title=label)
         ax.xaxis.grid(False)
     fig.tight_layout()
     return fig
@@ -596,12 +596,12 @@ def plot_screening_case(table, title=None):
     palette = get_discrete_colors(6)
     styles = {"within_applicability_domain": (palette[-1], "o", "Inside applicability domain"),
               "incomplete_reliability_information": (palette[2], "s", "Incomplete reliability information"),
-              "outside_applicability_domain": ("#9A9A9A", "X", "Outside applicability domain")}
+              "outside_applicability_domain": ("#6B6B6B", "X", "Outside applicability domain")}
     table = table.sort_values("rank_by_MSR", ascending=False).reset_index(drop=True)
     y = np.arange(len(table))
-    fig, axes = plt.subplots(1, 2, figsize=(9.0, 0.42 * len(table) + 2.0), sharey=True)
-    panels = ((axes[0], "predicted_MSR_mol_per_mol", r"Predicted MSR (mol mol$^{-1}$)", "rank_by_MSR", "(a) Molar basis"),
-              (axes[1], "predicted_WSR_g_per_g", r"Predicted WSR (g g$^{-1}$)", "rank_by_WSR", "(b) Mass basis"))
+    fig, axes = plt.subplots(1, 2, figsize=(7.0, 0.36 * len(table) + 1.9), sharey=True)
+    panels = ((axes[0], "predicted_MSR_mol_per_mol", r"Predicted MSR (mol mol$^{-1}$)", "rank_by_MSR", "Molar basis"),
+              (axes[1], "predicted_WSR_g_per_g", r"Predicted WSR (g g$^{-1}$)", "rank_by_WSR", "Mass basis"))
     for ax, column, xlabel, rank, title_panel in panels:
         values = table[column]
         ax.hlines(y, values.min() / 3, values, color="#CCCCCC", linewidth=1.0, zorder=1)
@@ -662,7 +662,7 @@ def plot_holdout_parity(development, holdout, holdout_metrics):
     light, dark = get_discrete_colors(2)
     fig, ax = plt.subplots(figsize=(6.0, 6.3))
     sns.scatterplot(x=development.actual, y=development.predicted, ax=ax, s=24, alpha=0.45, color=light,
-                    edgecolor="none", label="Development, OOF (mean of 3 repetitions)")
+                    edgecolor="none", label="Development, out-of-fold (mean of 3 repetitions)")
     sns.scatterplot(x=holdout.actual_log10_MSR, y=holdout.predicted_log10_MSR, ax=ax, s=45, marker="X",
                     color=dark, edgecolor=dark, linewidth=0.7, label="Holdout")
     ax.plot([low, high], [low, high], linestyle="--", linewidth=1.0, color="0.2")
@@ -674,3 +674,268 @@ def plot_holdout_parity(development, holdout, holdout_metrics):
     fig.tight_layout()
     return fig
 
+
+
+# ---------------------------------------------------------------------------
+# Retrospective and exploratory analyses of the selected model
+# ---------------------------------------------------------------------------
+
+LSER_LABELS = {
+    "lser_hybrid_gb": "LSER + GB hybrid",
+    "lser_free_slope_diagnostic": "LSER, free solubility slope*",
+    "lser_varying": "LSER, linear coefficients",
+    "lser_hypernet": "LSER, neural coefficients",
+    "lser_global": "LSER, single coefficients",
+}
+REFERENCE_GREY = "#9A9A9A"
+
+
+def _class_order(classes, weights):
+    """Classes by decreasing total weight (observations), ties alphabetical, as in the data figures."""
+    totals = pd.Series(weights, index=classes).groupby(level=0).sum()
+    return list(totals.sort_index().sort_values(ascending=False, kind="stable").index)
+
+
+def plot_atlas(atlas):
+    """Predicted log10(MSR) of every contaminant x surfactant pair, and its applicability.
+
+    Rows are contaminants grouped by class and columns surfactant structures grouped by class,
+    each sorted by mean prediction; white lines separate classes. (a) Predictions, with dots on
+    measured pairs. (b) Applicability-domain status, splitting pairs inside the domain by the
+    number of development observations of their class combination (descriptive coverage, not a
+    separate domain criterion).
+    """
+    import matplotlib.patches as mpatches
+    from matplotlib.colors import ListedColormap
+    set_plot_style()
+    grid = atlas.pivot(index="cont_group", columns="surf_group", values="predicted_log10_MSR")
+    contaminants = atlas.drop_duplicates("cont_group").set_index("cont_group")
+    surfactants = atlas.drop_duplicates("surf_group").set_index("surf_group")
+    row_classes = _class_order(atlas.contaminant_type.to_numpy(), atlas.n_observations.to_numpy())
+    column_classes = _class_order(atlas.surfactant_type.to_numpy(), atlas.n_observations.to_numpy())
+    rows = [g for c in row_classes for g in grid.loc[contaminants.index[contaminants.contaminant_type.eq(c)]]
+            .mean(axis=1).sort_values(ascending=False).index]
+    columns = [g for c in column_classes for g in grid[surfactants.index[surfactants.surfactant_type.eq(c)]]
+               .mean(axis=0).sort_values(ascending=False).index]
+    grid = grid.loc[rows, columns]
+    keyed = atlas.set_index(["cont_group", "surf_group"])
+    supported = keyed.class_combination_supported.unstack().loc[rows, columns]
+    status = keyed.ad_status.unstack().loc[rows, columns]
+    measured = keyed.measured.unstack().loc[rows, columns].to_numpy()
+    if not set(np.unique(status)) <= {"inside", "outside"}:
+        raise ValueError("The atlas figure codes only inside and outside applicability statuses.")
+    codes = np.where(status.eq("inside"), np.where(supported, 0, 1), 2)
+    palette = get_discrete_colors(6)
+    categories = [(palette[2], "Inside AD, class combination ≥ 5 development observations"),
+                  (palette[5], "Inside AD, class combination < 5 development observations"),
+                  ("#C8C8C8", "Outside AD")]
+
+    fig, axes = plt.subplots(2, 1, figsize=(10.5, 9.6), sharex=True)
+    image = axes[0].imshow(grid.to_numpy(), aspect="auto", cmap=get_shap_cmap(), interpolation="nearest")
+    y, x = np.nonzero(measured)
+    axes[0].scatter(x, y, s=5, color="white", edgecolor="#222222", linewidth=0.35, zorder=3)
+    colorbar = fig.colorbar(image, ax=axes[0], pad=0.012, aspect=22)
+    colorbar.set_label(f"Predicted {LOG_LABEL}")
+    colorbar.outline.set_visible(False)
+    axes[1].imshow(codes, aspect="auto", interpolation="nearest",
+                   cmap=ListedColormap([c for c, _ in categories]), vmin=-0.5, vmax=2.5)
+    row_counts = [sum(contaminants.loc[rows].contaminant_type.eq(c)) for c in row_classes]
+    column_counts = [sum(surfactants.loc[columns].surfactant_type.eq(c)) for c in column_classes]
+    row_edges, column_edges = np.cumsum(row_counts), np.cumsum(column_counts)
+    for ax, title in zip(axes, ("(a) Predicted MSR; dots mark measured pairs", "(b) Applicability domain")):
+        for edge in row_edges[:-1]:
+            ax.axhline(edge - 0.5, color="white", linewidth=2.0)
+        for edge in column_edges[:-1]:
+            ax.axvline(edge - 0.5, color="white", linewidth=2.0)
+        ax.set_yticks(row_edges - np.array(row_counts) / 2 - 0.5,
+                      [f"{fill(class_label(c), 16)}\n(n = {n})" for c, n in zip(row_classes, row_counts)], fontsize=9)
+        ax.set_title(title, loc="left")
+        ax.grid(False)
+        ax.tick_params(length=0)
+    axes[1].set_xticks(column_edges - np.array(column_counts) / 2 - 0.5,
+                       [f"{class_label(c)} (n = {n})" for c, n in zip(column_classes, column_counts)])
+    axes[0].set_ylabel("Contaminant class")
+    axes[1].set(ylabel="Contaminant class", xlabel="Surfactant class (active structures)")
+    counts = np.bincount(codes.ravel(), minlength=3)
+    handles = [mpatches.Patch(color=color, label=f"{label} ({count:,})")
+               for (color, label), count in zip(categories, counts)]
+    fig.colorbar(plt.cm.ScalarMappable(cmap=get_shap_cmap()), ax=axes[1], pad=0.012, aspect=22).ax.set_visible(False)
+    axes[1].legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=1, frameon=False)
+    fig.tight_layout()
+    return fig
+
+
+def plot_testing_effort(summary, calibration, models):
+    """(a) Probability that an observed top-three surfactant is among the first n tested, in
+    predicted order or at random; (b) RMSE on the remaining surfactants after subtracting the mean
+    residual of k measured surfactants, compared with the uncalibrated error of the same
+    observations. The full-offset line removes each list's own offset from all its observations
+    (in-sample, different denominator)."""
+    import matplotlib.lines as mlines
+    set_plot_style()
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.6))
+    handles = []
+    for name in (*models, "random_order"):
+        frame = summary[summary.Configuration.eq(name)].sort_values("tests")
+        if name == "random_order":
+            style = dict(color=REFERENCE_GREY, marker="none", linestyle="--", label="Random order")
+        else:
+            group = _group_style(name)
+            style = dict(color=group["color"], marker=group["marker"], linestyle="-", label=candidate_label(name))
+        axes[0].plot(frame.tests, frame.p_top3_found, markersize=6.5, markeredgecolor="white",
+                     markeredgewidth=0.6, zorder=3, **style)
+        handles.append(mlines.Line2D([], [], markersize=6.5, markeredgecolor="white", markeredgewidth=0.6, **style))
+    axes[0].axhline(0.9, color="0.2", linestyle=":", linewidth=1.0, zorder=1)
+    tests = sorted(summary.tests.unique())
+    axes[0].set(xticks=tests, xlim=(tests[0] - 0.3, tests[-1] + 0.3), ylim=(0.3, 1.02),
+                xlabel="Surfactants tested", ylabel="Lists with an observed top-three surfactant tested",
+                title="(a) Testing effort, unseen contaminants")
+    axes[0].yaxis.set_major_formatter(mpl.ticker.PercentFormatter(1.0, decimals=0))
+    axes[0].legend(handles=handles, loc="lower right", frameon=True, fontsize=9)
+
+    selected = calibration[calibration.Configuration.eq(models[0])]
+    designs = (("reference", get_discrete_colors(6)[-1], "o", "Most frequent surfactants"),
+               ("random", get_discrete_colors(6)[2], "s", "Random surfactants"))
+    for design, color, marker, label in designs:
+        frame = selected[selected.design.eq(design)].sort_values("k_measured")
+        k = frame.k_measured.astype(int)
+        axes[1].plot(k, frame.RMSE_mean_offset, color=color, marker=marker, markersize=6.5, markeredgecolor="white",
+                     markeredgewidth=0.6, zorder=3)
+        axes[1].plot(k, frame.RMSE_uncalibrated, color=color, linestyle="--", linewidth=1.2, zorder=2)
+    oracle = float(selected[selected.design.eq("oracle_full_offset")].RMSE_mean_offset.iloc[0])
+    axes[1].axhline(oracle, color="0.2", linestyle=":", linewidth=1.0, zorder=1)
+    legend = [mlines.Line2D([], [], color=color, marker=marker, markersize=6.5, markeredgecolor="white", label=label)
+              for _, color, marker, label in designs]
+    legend += [mlines.Line2D([], [], color="0.35", label="Offset subtracted"),
+               mlines.Line2D([], [], color="0.35", linestyle="--", linewidth=1.2, label="Uncalibrated (matched)"),
+               mlines.Line2D([], [], color="0.2", linestyle=":", linewidth=1.0,
+                             label="Full offset (in-sample)")]
+    axes[1].set(xticks=[1, 2, 3], xlim=(0.7, 3.3), xlabel="Surfactants measured for the new contaminant",
+                ylabel=f"{RMSE_LABEL}, remaining surfactants", title="(b) Offset recalibration, selected model")
+    low = min(oracle, float(selected.RMSE_mean_offset.min()))
+    high = float(selected.RMSE_uncalibrated.max())
+    axes[1].set_ylim(low - 0.04, high + 0.17)
+    axes[1].legend(handles=legend, loc="upper center", ncol=1, frameon=True, fontsize=10)
+    fig.tight_layout()
+    return fig
+
+
+def plot_conformal(widths, coverage):
+    """(a) Grouped split-conformal half-width of the 90% interval by AD status; (b) empirical
+    coverage at the 80% and 90% nominal levels (dotted), from leave-one-group-out recalibration and
+    on the recorded holdout with unseen-surfactant widths."""
+    import matplotlib.lines as mlines
+    set_plot_style()
+    scenarios = list(SCENARIO_LABELS)
+    status_colors = dict(zip(("inside", "outside", "incomplete"), get_discrete_colors(6)[::2]))
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.6), gridspec_kw={"width_ratios": [1.15, 1]})
+    level = widths[widths.level.eq(0.9)]
+    statuses = [s for s in ("inside", "outside", "incomplete") if s in set(level.ad_status)]
+    width = 0.8 / len(statuses)
+    for k, status in enumerate(statuses):
+        frame = level[level.ad_status.eq(status)].set_index("Scenario").reindex(scenarios)
+        x = np.arange(len(scenarios)) + (k - (len(statuses) - 1) / 2) * width
+        bars = axes[0].bar(x, frame.half_width_log10, width=width * 0.95, color=status_colors[status],
+                           label=f"{status.capitalize()} AD")
+        for bar, value in zip(bars, frame.half_width_log10):
+            axes[0].text(bar.get_x() + bar.get_width() / 2, value + 0.02, f"{value:.2f}", ha="center",
+                         va="bottom", fontsize=9)
+    axes[0].set_xticks(np.arange(len(scenarios)), [SCENARIO_LABELS[s] for s in scenarios])
+    axes[0].set(ylabel=r"Interval half-width, $\log_{10}(\mathrm{MSR})$", title="(a) 90% interval half-width",
+                ylim=(0, float(level.half_width_log10.max()) * 1.18))
+    axes[0].xaxis.grid(False)
+    axes[0].legend(loc="upper left", frameon=True, fontsize=9)
+    populations = [*scenarios, "holdout"]
+    labels = [*(SCENARIO_LABELS[s] for s in scenarios), "Reserved holdout"]
+    dark = get_discrete_colors(6)[-1]
+    for nominal, marker in ((0.8, "s"), (0.9, "o")):
+        frame = coverage[coverage.level.eq(nominal)].set_index("Scenario").reindex(populations)
+        axes[1].plot(np.arange(len(populations)), frame.coverage, linestyle="none", marker=marker, markersize=7.5,
+                     color=dark, markeredgecolor="white", markeredgewidth=0.6, zorder=3)
+        axes[1].axhline(nominal, color="0.2", linestyle=":", linewidth=1.0, zorder=1)
+    axes[1].set_xticks(np.arange(len(populations)), [fill(label, 12) for label in labels])
+    axes[1].set(xlim=(-0.5, len(populations) - 0.5), ylim=(0.7, 0.97), ylabel="Achieved coverage",
+                title="(b) Empirical coverage")
+    axes[1].yaxis.set_major_formatter(mpl.ticker.PercentFormatter(1.0, decimals=0))
+    axes[1].xaxis.grid(False)
+    handles = [mlines.Line2D([], [], color=dark, marker=m, linestyle="none", markersize=7.5, markeredgecolor="white",
+                             label=label) for m, label in (("o", "90% nominal"), ("s", "80% nominal"))]
+    handles.append(mlines.Line2D([], [], color="0.2", linestyle=":", linewidth=1.0, label="Nominal level"))
+    axes[1].legend(handles=handles, loc="lower left", frameon=True, fontsize=9)
+    fig.tight_layout()
+    return fig
+
+
+def plot_case_demand(demand):
+    """Surfactant mass required to solubilize the case's contaminant mass under the idealized
+    equilibrium balance, by candidate; labels give the flushing-solution volume. Candidates whose
+    CMC exceeds the injected concentration are not shown."""
+    import matplotlib.patches as mpatches
+    set_plot_style()
+    frame = demand[demand.above_CMC].sort_values("surfactant_mass_t", ascending=False).reset_index(drop=True)
+    colors = {"inside": get_discrete_colors(6)[-1], "outside": REFERENCE_GREY}
+    fig, ax = plt.subplots(figsize=(7.2, 0.42 * len(frame) + 1.6))
+    y = np.arange(len(frame))
+    ax.barh(y, frame.surfactant_mass_t, color=[colors.get(s, get_discrete_colors(6)[2])
+                                               for s in frame.applicability_domain], height=0.65)
+    top = float(frame.surfactant_mass_t.max())
+    for yi, (mass, volume) in enumerate(zip(frame.surfactant_mass_t, frame.flushing_volume_m3)):
+        ax.text(mass + 0.015 * top, yi, f"{mass:,.0f} t;  V = {volume:,.0f} m$^3$", va="center", fontsize=9)
+    ax.set_yticks(y, frame.surfactant)
+    ax.set(xlim=(0, top * 1.42), xlabel="Total injected surfactant mass (t)")
+    ax.yaxis.grid(False)
+    ax.tick_params(axis="y", length=0)
+    present = [s for s in ("inside", "outside") if s in set(frame.applicability_domain)]
+    labels = {"inside": "Inside applicability domain", "outside": "Outside applicability domain"}
+    ax.legend(handles=[mpatches.Patch(color=colors[s], label=labels[s]) for s in present], loc="upper right",
+              frameon=True, fontsize=9)
+    fig.tight_layout()
+    return fig
+
+
+def plot_lser_comparison(table, selected):
+    """RMSE of the selected model and the exploratory LSER candidates on the three development
+    axes (means over repetitions) and on the reserved holdout. *Diagnostic variant with a free
+    slope on the aqueous mole fraction; not physically consistent."""
+    import matplotlib.lines as mlines
+    set_plot_style()
+    order = [selected, *[n for n in LSER_LABELS if n in set(table.Configuration)]]
+    frame = table.set_index("Configuration").loc[order]
+    columns = [*SCENARIO_LABELS, "holdout_RMSE"]
+    titles = [*SCENARIO_LABELS.values(), "Reserved holdout"]
+    values = frame[columns].to_numpy(float)
+    low, high = np.floor(np.nanmin(values) * 10) / 10 - 0.05, np.ceil(np.nanmax(values) * 10) / 10 + 0.12
+    positions = np.arange(len(order))[::-1]
+    selected_style = _group_style(selected)
+    exploratory = get_discrete_colors(6)[1]
+    fig, axes = plt.subplots(1, 4, figsize=(10.5, 4.3), sharey=True)
+    for i, (ax, column, title) in enumerate(zip(axes, columns, titles)):
+        for y, name in zip(positions, order):
+            value = frame.loc[name, column]
+            if not np.isfinite(value):
+                continue
+            if name == selected:
+                ax.plot(value, y, marker=selected_style["marker"], markersize=8, color=selected_style["color"],
+                        markeredgecolor="white", markeredgewidth=0.6, linestyle="none", zorder=3)
+            else:
+                diagnostic = name == "lser_free_slope_diagnostic"
+                ax.plot(value, y, marker="D", markersize=6.5, color=exploratory, linestyle="none", zorder=3,
+                        markerfacecolor="white" if diagnostic else exploratory, markeredgewidth=1.2 if diagnostic else 0.6,
+                        markeredgecolor=exploratory if diagnostic else "white")
+            ax.annotate(f"{value:.2f}", (value, y), xytext=(7, 0), textcoords="offset points", va="center",
+                        fontsize=9)
+        ax.axvline(frame.loc[selected, column], color="0.2", linestyle=":", linewidth=1.0, zorder=1)
+        ax.set(xlim=(low, high), title=f"({chr(97 + i)}) " + fill(title, 12))
+        ax.yaxis.grid(False)
+        ax.tick_params(axis="y", length=0)
+    axes[0].set_yticks(positions, [candidate_label(n) if n == selected else LSER_LABELS[n] for n in order])
+    fig.supxlabel(RMSE_LABEL, fontsize=11, y=0.04)
+    handles = [mlines.Line2D([], [], marker=selected_style["marker"], color=selected_style["color"], linestyle="none",
+                             markersize=8, markeredgecolor="white", label="Selected model"),
+               mlines.Line2D([], [], marker="D", color=exploratory, linestyle="none", markersize=6.5,
+                             markeredgecolor="white", label="Exploratory LSER candidates"),
+               mlines.Line2D([], [], marker="D", color=exploratory, markerfacecolor="white", linestyle="none",
+                             markersize=6.5, label="Diagnostic variant*")]
+    height = _figure_legend(fig, handles, ncol=3)
+    fig.tight_layout(rect=(0, 0.03, 1, 1 - height))
+    return fig

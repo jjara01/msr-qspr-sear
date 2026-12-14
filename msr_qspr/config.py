@@ -180,6 +180,11 @@ STAGE_CODE = {
                                         'msr_qspr/final.py', 'msr_qspr/reliability.py', 'msr_qspr/residuals.py', 'msr_qspr/inference.py'),
     'holdout': COMPARISON_CODE + ('msr_qspr/reporting.py', 'msr_qspr/final.py',
                                  'msr_qspr/diagnostics.py', 'msr_qspr/reliability.py', 'msr_qspr/residuals.py', 'msr_qspr/inference.py'),
+    # Post-publication analyses of the frozen selected model; they never refit or rescore it.
+    'atlas': COMPARISON_CODE + ('msr_qspr/final.py', 'msr_qspr/reliability.py', 'msr_qspr/residuals.py',
+                               'msr_qspr/inference.py', 'msr_qspr/screening.py', 'msr_qspr/atlas.py'),
+    'exploratory_lser': ('msr_qspr/config.py', 'msr_qspr/artifacts.py', 'msr_qspr/data.py', 'msr_qspr/chemistry.py',
+                         'msr_qspr/validation.py', 'msr_qspr/lser.py'),
 }
 
 

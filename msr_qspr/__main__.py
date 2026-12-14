@@ -87,6 +87,18 @@ def _parser():
     output.add_argument('--output', type=Path, help='Write the ranking to this CSV file')
     output.add_argument('--save', metavar='NAME', help='Save the ranking as a case in screening/cases/ for report')
 
+    atlas = add('atlas', 'Predict every contaminant x surfactant combination of the dataset with the fitted bundle',
+                'Score all dataset contaminants against all active surfactant structures, with AD status, '
+                'measured-pair markers and class-combination support. Reads no MSR values.')
+    atlas.add_argument('--bundle', type=Path, metavar='DIR', help='Fitted bundle (default: the one in final_model/)')
+
+    lser = add('explore-lser', 'Exploratory physics-structured LSER candidates on the published outer folds',
+               'Cross-validate the exploratory LSER candidates (requires Torch) on the selected model\'s '
+               'published outer folds and fit them on all development observations. They are not candidates '
+               'of the original comparison. The reserved holdout is scored only with --confirm-holdout, once.')
+    lser.add_argument('--confirm-holdout', action='store_true',
+                      help='Also score the exploratory candidates once on the reserved holdout')
+
     add('app', 'Open the interactive prediction application')
     return parser
 
@@ -169,11 +181,20 @@ def _run(args):
         return {'command': command, **run(artifacts.artifact_directory('characterization'))}
     if command == 'report':
         from msr_qspr.reporting import build_report
-        result = build_report(config.ARTIFACTS_DIR, stages=args.stage, log=_log)
-        result['status'] = 'failed' if result['invalid'] or result['error'] else 'complete'
-        return {'command': command, **result}
+        return {'command': command, **build_report(config.ARTIFACTS_DIR, stages=args.stage, log=_log)}
     if command == 'screen':
         return _screen(args)
+    if command == 'atlas':
+        from msr_qspr.atlas import run
+        if args.bundle is not None:
+            os.environ['MSR_BUNDLE_DIR'] = str(args.bundle.resolve())
+        return {'command': command, 'status': 'complete', **run(log=_log)}
+    if command == 'explore-lser':
+        from msr_qspr.lser import run
+        from msr_qspr.reporting import VerifiedOutputs
+        result = run(VerifiedOutputs(config.ARTIFACTS_DIR), artifacts.artifact_directory('exploratory_lser'),
+                     confirm_holdout=args.confirm_holdout, n_jobs=config._n_jobs(), log=_log)
+        return {'command': command, 'status': 'complete', **result}
     if command == 'app':
         from streamlit.web import cli
         sys.argv = ['streamlit', 'run', str(Path(__file__).with_name('application.py'))]
@@ -313,7 +334,9 @@ def main(argv=None):
     if result is None:
         return 0
     _emit(result)
-    return 1 if result.get('status') == 'failed' else 0
+    if result.get('status') == 'failed' or (args.command == 'report' and result.get('status') == 'incomplete'):
+        return 1
+    return 0
 
 
 def cli():

@@ -261,8 +261,6 @@ class MSRPredictor:
             valid, message = self.validate_smiles(smiles, surfactant=role == "surfactant")
             if not valid:
                 raise ValueError(f"Invalid {role} input: {message}")
-        from msr_qspr.chemistry import add_descriptors
-        from msr_qspr.preprocessing import build_predictor_matrix
         schema = self.pipe.named_steps["schema"]
         for name, value in (('CMC', cmc), ('WaterSolubility', water_solubility)):
             if name in schema.columns_ and value is not None:
@@ -281,25 +279,63 @@ class MSRPredictor:
             "SMILES_contaminant": cont_smiles.strip(),
             "SMILES_surfactant": surf_smiles.strip(),
         }
+        result, status = self._assemble_inputs(pd.DataFrame([base]), [contaminant_name], [contaminant_cas])
+        result.attrs['abraham_descriptor_status'] = status[0]
+        return result
+
+    def build_inputs(self, queries: pd.DataFrame):
+        """Predictor inputs for many (contaminant, surfactant) queries, with the scalar checks.
+
+        queries has columns SMILES_contaminant, SMILES_surfactant, ContaminantType,
+        SurfactantType, CMC (mol/L), WaterSolubility (g/L) and optionally Contaminant and
+        contaminant_cas. Reference properties used by the model are required here (no
+        imputation). Descriptors are computed once per distinct structure. Returns the predictor
+        matrix in query order and the Abraham descriptor status of each query.
+        """
+        for role, column in (("contaminant", "SMILES_contaminant"), ("surfactant", "SMILES_surfactant")):
+            for smiles in queries[column].unique():
+                valid, message = self.validate_smiles(smiles, surfactant=role == "surfactant")
+                if not valid:
+                    raise ValueError(f"Invalid {role} input {smiles}: {message}")
+        schema = self.pipe.named_steps["schema"]
+        for name in ('CMC', 'WaterSolubility'):
+            values = pd.to_numeric(queries[name], errors='coerce')
+            if name in schema.columns_ and not (np.isfinite(values) & values.gt(0)).all():
+                raise ValueError(f'{name} must be finite and positive for every query.')
+        base = pd.DataFrame({
+            "ContaminantType": queries.ContaminantType.to_numpy(),
+            "SurfactantType": queries.SurfactantType.to_numpy(),
+            "CMC": queries.CMC.to_numpy(float) if 'CMC' in schema.columns_ else np.nan,
+            "WaterSolubility": (queries.WaterSolubility.to_numpy(float)
+                                if 'WaterSolubility' in schema.columns_ else np.nan),
+            "SMILES_contaminant": queries.SMILES_contaminant.str.strip().to_numpy(),
+            "SMILES_surfactant": queries.SMILES_surfactant.str.strip().to_numpy(),
+        })
+        missing = [None] * len(queries)
+        return self._assemble_inputs(base, queries.get('Contaminant', missing),
+                                     queries.get('contaminant_cas', missing))
+
+    def _assemble_inputs(self, base, contaminant_names, contaminant_cas):
+        from msr_qspr.chemistry import add_descriptors
+        from msr_qspr.preprocessing import build_predictor_matrix
+        schema = self.pipe.named_steps["schema"]
         if schema.counterion_policy_ is None:
-            row = pd.DataFrame([base])
+            rows = base
         else:
-            row = add_descriptors(pd.DataFrame([base]), counterion_policy=schema.counterion_policy_)
-        status = 'not_required'
+            rows = add_descriptors(base, counterion_policy=schema.counterion_policy_)
+        status = np.full(len(rows), 'not_required', dtype=object)
         from msr_qspr.abraham import ABRAHAM_DESCRIPTORS, STATUS_COLUMN, attach_descriptors, load_panel
         if set(ABRAHAM_DESCRIPTORS) & set(schema.columns_):
             if self._abraham_panel is None:
                 self._abraham_panel = load_panel(self.abraham_directory)
-            row = row.assign(Contaminant=contaminant_name, contaminant_cas=contaminant_cas)
-            row = attach_descriptors(row, panel=self._abraham_panel, provider=self.abraham_provider)
-            status = row[STATUS_COLUMN].iloc[0]
-            row = row.drop(columns=['Contaminant', 'contaminant_cas', STATUS_COLUMN])
-        X = build_predictor_matrix(row)
+            rows = rows.assign(Contaminant=list(contaminant_names), contaminant_cas=list(contaminant_cas))
+            rows = attach_descriptors(rows, panel=self._abraham_panel, provider=self.abraham_provider)
+            status = rows[STATUS_COLUMN].to_numpy()
+            rows = rows.drop(columns=['Contaminant', 'contaminant_cas', STATUS_COLUMN])
+        X = build_predictor_matrix(rows)
         if not set(schema.columns_) <= set(X):
             raise ValueError("Inference cannot supply the fitted predictor schema.")
-        result = X.loc[:, list(schema.columns_)].copy()
-        result.attrs['abraham_descriptor_status'] = status
-        return result
+        return X.loc[:, list(schema.columns_)].copy(), status
 
     def _compute_ad(self, row) -> ADResult:
         def criterion(name, description, state, value, threshold, calibration):

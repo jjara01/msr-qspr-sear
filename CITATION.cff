@@ -2,10 +2,9 @@ cff-version: 1.2.0
 message: "If you use this software or its data, please cite it as below."
 title: "msr-qspr: grouped QSPR modeling of molar solubilization ratios for surfactant screening"
 type: software
-version: 1.0.0
+version: 1.1.0
 license: MIT
-date-released: "2026-11-23"
-doi: "10.5281/zenodo.24464886"
+doi: "10.5281/zenodo.25184683"
 abstract: >-
   msr-qspr predicts the molar solubilization ratio (MSR) of hydrophobic organic
   contaminants in aqueous surfactant solutions for preliminary surfactant

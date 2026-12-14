@@ -909,6 +909,54 @@ class VerifiedOutputs:
             raise InvalidArtifact('The characterization was produced from a different workbook.')
         return StageOutputs('characterization', directory, files)
 
+    @_cached_property
+    def atlas(self):
+        """Signed prediction atlas of the selected fitted bundle (screening/atlas/)."""
+        from msr_qspr.atlas import ATLAS_FILES, atlas_directory
+        directory = atlas_directory(self.root)
+        if not (directory / 'atlas.json').is_file():
+            raise MissingArtifact(f'No prediction atlas in {directory}; run atlas.')
+        identity = verify_signed_file(directory / 'atlas.json')
+        files = {}
+        for name in (*ATLAS_FILES, 'atlas.json'):
+            verify_signed_file(directory / name, identity)
+            files[name] = directory / name
+        outputs = StageOutputs('screening', directory, files)
+        record = outputs.json('atlas.json')
+        from msr_qspr.data import verify_scientific_inputs
+        if (record.get('identity') != identity or record.get('model_sha256') != self.bundle.manifest['model_sha256']
+                or record.get('workbook') != verify_scientific_inputs()):
+            raise InvalidArtifact('The atlas does not describe the selected fitted bundle and frozen workbook.')
+        return outputs
+
+    @_cached_property
+    def exploratory_lser(self):
+        """Exploratory LSER outputs bound to the verified comparison OOF and atlas.
+
+        The holdout table is either scored by `explore-lser --confirm-holdout` (holdout.csv) or an
+        imported historical result with its own provenance record (holdout_imported.csv/.json).
+        """
+        from msr_qspr import lser
+        directory = self.directory('exploratory_lser')
+        if not (directory / 'final_fit.json').is_file():
+            raise MissingArtifact(f'No exploratory LSER outputs in {directory}; run explore-lser.')
+        identity = verify_signed_file(directory / 'final_fit.json')
+        outputs = self._signed_stage('exploratory_lser', lser.FILES, identity)
+        record = outputs.json('final_fit.json')
+        if (record.get('identity') != identity
+                or record.get('comparison_oof_sha256') != artifacts.file_sha256(
+                    self.comparison.files['primary_oof_predictions.csv'])
+                or record.get('atlas_sha256') != artifacts.file_sha256(self.atlas.files['atlas.csv'])):
+            raise InvalidArtifact('Exploratory LSER outputs do not belong to the verified comparison and atlas.')
+        if (directory / lser.HOLDOUT_FILE).exists():
+            verify_signed_file(directory / lser.HOLDOUT_FILE)
+            outputs.files[lser.HOLDOUT_FILE] = directory / lser.HOLDOUT_FILE
+        if (directory / lser.IMPORTED_HOLDOUT_FILE).exists():
+            lser.verify_imported_holdout(directory)
+            for name in (lser.IMPORTED_HOLDOUT_FILE, lser.IMPORTED_HOLDOUT_RECORD):
+                outputs.files[name] = directory / name
+        return outputs
+
 
 @_lru_cache(maxsize=4)
 def _verified_outputs(root):
@@ -950,7 +998,7 @@ def candidate_label(name):
 
 def feature_label_plain(name):
     from msr_qspr.plotting import feature_label
-    return {'CMC': 'log10 CMC', 'WaterSolubility': 'log10 Sw'}.get(name) or feature_label(name)
+    return {'CMC': 'log10 CMC', 'WaterSolubility': 'log10 S_cont'}.get(name) or feature_label(name)
 
 
 class ReportData:
@@ -1371,22 +1419,15 @@ def table_within_contaminant_ranking(data):
     least RANKING_MIN_LIST observations and RANKING_MIN_DISTINCT distinct responses; both models are
     scored on the same lists.
     """
-    oof = data.oof[data.oof.Scenario.eq('unseen_contaminant')]
+    lists = ranking_lists(data.oof, (data.selected, RANKING_COMPARATOR))
     rows = []
     for model in (data.selected, RANKING_COMPARATOR):
-        frame = oof[oof.Configuration.eq(model)]
+        frame = lists[lists.Configuration.eq(model)]
         for (repetition, contaminant), group in frame.groupby(['Repetition', 'contaminant_group']):
-            if len(group) < RANKING_MIN_LIST or group.actual_log10_MSR.nunique() < RANKING_MIN_DISTINCT:
-                continue
             rows.append({'Configuration': model, 'label': candidate_label(model), 'Repetition': repetition,
                          'contaminant_group': contaminant, 'ContaminantType': group.ContaminantType.iloc[0],
                          **_ranked_list(group)})
-    table = pd.DataFrame(rows)
-    keys = [set(map(tuple, table.loc[table.Configuration.eq(m), ['Repetition', 'contaminant_group']].values))
-            for m in (data.selected, RANKING_COMPARATOR)]
-    if keys[0] != keys[1]:
-        raise InvalidArtifact('Ranking lists differ between the compared models.')
-    return table
+    return pd.DataFrame(rows)
 
 
 def _ranking_statistics(frame):
@@ -1521,6 +1562,218 @@ def table_holdout_composition(data):
 # Report outputs
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------- post-publication analyses
+# Computed from verified stage outputs only; nothing is refitted or rescored.
+EFFORT_MODELS = ('physicochemical_ridge', 'property_linear')   # compared with the selected model
+DEMAND_CONTAMINANT_KG, DEMAND_SURFACTANT_G_PER_L = 1000.0, 10.0
+
+
+def ranking_lists(oof, configurations):
+    """Unseen-contaminant ranking lists: (repetition, contaminant) groups with at least
+    RANKING_MIN_LIST observations and RANKING_MIN_DISTINCT distinct responses, identical for every
+    configuration."""
+    frame = oof[oof.Scenario.eq('unseen_contaminant') & oof.Configuration.isin(configurations)]
+    size = frame.groupby(['Configuration', 'Repetition', 'contaminant_group']).actual_log10_MSR
+    frame = frame[size.transform('size').ge(RANKING_MIN_LIST) & size.transform('nunique').ge(RANKING_MIN_DISTINCT)]
+    keys = {frozenset(map(tuple, g[['Repetition', 'contaminant_group']].drop_duplicates().values))
+            for _, g in frame.groupby('Configuration')}
+    if len(keys) != 1:
+        raise InvalidArtifact('Ranking lists differ between the compared models.')
+    return frame
+
+
+def _conformal(data):
+    from msr_qspr.uncertainty import conformal_intervals
+    return data._memo('conformal', lambda: conformal_intervals(
+        data.outputs.reliability.table('observation_status.csv', dtype={'observation_id': str}),
+        data.outputs.holdout.table('predictions.csv', dtype={'observation_id': str})))
+
+
+def table_conformal_widths(data):
+    return _conformal(data)[0]
+
+
+def table_conformal_coverage(data):
+    return _conformal(data)[1]
+
+
+def table_study_effect(data):
+    from msr_qspr.uncertainty import study_effect
+    return study_effect(data.oof[data.oof.Configuration.eq(data.selected)])
+
+
+def table_temperature_errors(data):
+    from msr_qspr.data import corpus_metadata
+    from msr_qspr.uncertainty import temperature_errors
+    temperatures = corpus_metadata().set_index('row_id').temperature_C
+    return temperature_errors(data.outputs.reliability.table('observation_status.csv', dtype={'observation_id': str}),
+                              temperatures)
+
+
+def table_repeated_pair_spread(data):
+    from msr_qspr.uncertainty import repeated_pair_spread
+    return repeated_pair_spread(data.outputs.characterization.table('repeated_active_pairs.csv'))
+
+
+def table_extreme_errors(data):
+    from msr_qspr.uncertainty import extreme_errors
+    return extreme_errors(data.outputs.characterization.table('extreme_observations.csv'),
+                          data.outputs.reliability.table('observation_status.csv', dtype={'observation_id': str}))
+
+
+def _effort_lists(data):
+    return data._memo('effort_lists', lambda: ranking_lists(data.oof, (data.selected, *EFFORT_MODELS)))
+
+
+def _testing_effort(data):
+    from msr_qspr.screening import testing_effort
+    return data._memo('testing_effort', lambda: testing_effort(_effort_lists(data), (data.selected, *EFFORT_MODELS)))
+
+
+def table_testing_effort(data):
+    return _testing_effort(data)
+
+
+def table_testing_effort_summary(data):
+    from msr_qspr.screening import testing_effort_summary
+    return testing_effort_summary(_testing_effort(data))
+
+
+def table_tests_needed(data):
+    from msr_qspr.screening import tests_needed
+    return tests_needed(_testing_effort(data))
+
+
+def _recalibration(data):
+    from msr_qspr.screening import offset_recalibration
+
+    def compute():
+        lists = _effort_lists(data)
+        # Frequency of each active structure among the observations of the eligible lists.
+        frequency = (lists[lists.Configuration.eq(data.selected)].drop_duplicates('observation_id')
+                     .active_structure_group.value_counts())
+        return offset_recalibration(lists, (data.selected, EFFORT_MODELS[0]), frequency)
+    return data._memo('recalibration', compute)
+
+
+def table_offset_recalibration(data):
+    return _recalibration(data)
+
+
+def table_offset_recalibration_summary(data):
+    from msr_qspr.screening import offset_recalibration_summary
+    return data._memo('recalibration_summary', lambda: offset_recalibration_summary(_recalibration(data)))
+
+
+def _saved_cases(data):
+    """Saved screening cases checked against the selected fitted bundle: (name, metadata, ranking)."""
+    cases = sorted((data.outputs.directory('screening') / 'cases').glob('*.csv'))
+    if not cases:
+        raise MissingArtifact('No screening cases in screening/cases/; save one with screen --save NAME.')
+    model_sha256 = data.outputs.bundle.manifest['model_sha256']
+    loaded = []
+    for path in cases:
+        metadata = json.loads(path.with_suffix('.json').read_text()) if path.with_suffix('.json').is_file() else {}
+        if metadata.get('model_sha256') != model_sha256:
+            raise InvalidArtifact(f'Screening case {path.name} was not produced with the selected fitted bundle.')
+        if metadata.get('ranking_sha256') != artifacts.file_sha256(path):
+            raise InvalidArtifact(f'Screening case {path.name} failed its checksum.')
+        loaded.append((path.stem, metadata, pd.read_csv(path)))
+    return loaded
+
+
+def table_case_demand(data):
+    """Idealized equilibrium demand of every saved case: 1 t of contaminant at 10 g/L surfactant,
+    with the case's own CMC values."""
+    from msr_qspr.screening import equilibrium_demand
+    tables = []
+    for name, metadata, ranking in _saved_cases(data):
+        cmc = {row['surfactant']: row['cmc'] for row in metadata['surfactants']}
+        tables.append(equilibrium_demand(ranking, cmc, contaminant_kg=DEMAND_CONTAMINANT_KG,
+                                         surfactant_g_per_l=DEMAND_SURFACTANT_G_PER_L).assign(case=name))
+    return pd.concat(tables, ignore_index=True)
+
+
+def table_atlas_variance(data):
+    from msr_qspr.atlas import variance_decomposition
+    return variance_decomposition(data.outputs.atlas.table('atlas.csv'))
+
+
+def table_atlas_class_coverage(data):
+    from msr_qspr.atlas import class_coverage
+    return class_coverage(data.outputs.atlas.table('atlas.csv'))
+
+
+def _additive(data):
+    def compute():
+        from msr_qspr.atlas import additive_departure, observation_groups
+        from msr_qspr.data import _read_workbook, corpus_metadata
+        data.outputs.holdout   # reserved responses are decoded only after the recorded holdout evaluation
+        responses, _ = _read_workbook(['row_id', 'MSR'])
+        observations = observation_groups(corpus_metadata()).merge(responses, on='row_id', validate='one_to_one')
+        observations['log10_MSR'] = np.log10(observations.MSR.astype(float))
+        return additive_departure(data.outputs.atlas.table('atlas.csv'), observations)
+    return data._memo('additive', compute)
+
+
+def table_additive_departure(data):
+    return _additive(data)[0]
+
+
+def table_additive_departure_pairs(data):
+    return _additive(data)[1]
+
+
+def table_lser_comparison(data):
+    """Exploratory LSER candidates and the selected model: development RMSE per axis and holdout
+    RMSE, each with its source. The selected model's holdout is its recorded reserved evaluation."""
+    from msr_qspr import lser
+    outputs = data.outputs.exploratory_lser
+    summary = outputs.table('summary.csv')
+    table = summary.pivot(index='Configuration', columns='Scenario', values='RMSE').reset_index()
+    table.columns.name = None
+    holdout = []
+    for name, source in ((lser.HOLDOUT_FILE, 'explore-lser --confirm-holdout'),
+                         (lser.IMPORTED_HOLDOUT_FILE, 'imported: ' + (
+                             lser.verify_imported_holdout(outputs.directory)['execution']
+                             if lser.IMPORTED_HOLDOUT_FILE in outputs.files else ''))):
+        if name in outputs.files:
+            holdout.append(outputs.table(name)[['Configuration', 'RMSE']].rename(
+                columns={'RMSE': 'holdout_RMSE'}).assign(holdout_source=source))
+    selected = pd.DataFrame({'Configuration': [data.selected],
+                             'holdout_RMSE': [data.outputs.holdout.json('metrics.json')['RMSE']],
+                             'holdout_source': ['recorded reserved evaluation of the selected model']})
+    holdout = pd.concat([*holdout, selected], ignore_index=True)
+    if holdout.Configuration.duplicated().any():
+        raise InvalidArtifact('Exploratory holdout results are available from more than one source.')
+    table = table.merge(holdout, on='Configuration', how='left')
+    table['role'] = np.where(table.Configuration.eq(data.selected), 'selected model (original comparison)',
+                             'exploratory')
+    return table
+
+
+def figure_atlas(data):
+    return _plot('plot_atlas', data.outputs.atlas.table('atlas.csv'))
+
+
+def figure_testing_effort(data):
+    return _plot('plot_testing_effort', table_testing_effort_summary(data), table_offset_recalibration_summary(data),
+                 (data.selected, *EFFORT_MODELS))
+
+
+def figure_conformal(data):
+    return _plot('plot_conformal', *_conformal(data))
+
+
+def figure_case_demand(data):
+    demand = table_case_demand(data)
+    return {f'case_demand_{name}': _plot('plot_case_demand', frame) for name, frame in demand.groupby('case')}
+
+
+def figure_lser_comparison(data):
+    return _plot('plot_lser_comparison', table_lser_comparison(data), data.selected)
+
+
 def _plot(name, *args, **kwargs):
     from msr_qspr import plotting
     return getattr(plotting, name)(*args, **kwargs)
@@ -1562,19 +1815,10 @@ def figure_ranking(data):
 
 def figure_screening_cases(data):
     """One figure per saved screening case (screen --save NAME)."""
-    cases = sorted((data.outputs.directory('screening') / 'cases').glob('*.csv'))
-    if not cases:
-        raise MissingArtifact('No screening cases in screening/cases/; save one with screen --save NAME.')
-    model_sha256 = data.outputs.bundle.manifest['model_sha256']
     figures = {}
-    for path in cases:
-        metadata = json.loads(path.with_suffix('.json').read_text()) if path.with_suffix('.json').is_file() else {}
-        if metadata.get('model_sha256') != model_sha256:
-            raise InvalidArtifact(f'Screening case {path.name} was not produced with the selected fitted bundle.')
-        if metadata.get('ranking_sha256') != artifacts.file_sha256(path):
-            raise InvalidArtifact(f'Screening case {path.name} failed its checksum.')
+    for name, metadata, ranking in _saved_cases(data):
         title = metadata.get('contaminant_name') or metadata.get('contaminant_smiles')
-        figures[f'case_{path.stem}'] = _plot('plot_screening_case', pd.read_csv(path), title)
+        figures[f'case_{name}'] = _plot('plot_screening_case', ranking, title)
     return figures
 
 
@@ -1619,23 +1863,24 @@ def _outputs():
                      'log10(MSR) by contaminant and surfactant class, with observation counts.', char, use=MAIN,
                      command=characterize),
         ReportOutput('class_coverage', 'characterization', F, 'class_coverage',
-                     'Observations per contaminant and surfactant class.', char, command=characterize),
+                     'Observations per contaminant and surfactant class.', char, use=MAIN,
+                     command=characterize),
         ReportOutput('partition_ecdf', 'characterization', F, 'partition_ecdf',
                      'log10(MSR) cumulative distributions of the development and holdout populations.', char,
                      command=characterize),
         ReportOutput('target_distribution', 'characterization', F, 'target_distribution',
                      'log10(MSR) histogram and cumulative distribution of all observations.', char, command=characterize),
         ReportOutput('target_diagnostics', 'characterization', F, 'target_diagnostics',
-                     'MSR histogram and normal Q-Q plots on the raw and log10 scales.', char, command=characterize),
+                     'MSR histogram and normal Q-Q plots on the raw and log10 scales.', char, use='auxiliary', command=characterize),
         ReportOutput('physicochemical_properties', 'characterization', F, 'physicochemical_properties',
                      'CMC and aqueous solubility by class, and Spearman correlations with log10(MSR).', char,
-                     command=characterize),
+                     use='auxiliary', command=characterize),
         ReportOutput('group_heterogeneity', 'characterization', F, 'group_heterogeneity',
                      'log10(MSR) range and median of the largest publication and surfactant groups.', char,
-                     command=characterize),
+                     use='auxiliary', command=characterize),
         ReportOutput('condition_coverage', 'characterization', F, 'condition_coverage',
                      'Assay-temperature reporting and its availability by contaminant class.', char,
-                     command=characterize),
+                     use='auxiliary', command=characterize),
         ReportOutput('characterization_tables', 'characterization', T, '*',
                      'Descriptive tables of all accepted observations and the characterization report.', char,
                      command=characterize),
@@ -1655,11 +1900,13 @@ def _outputs():
                      figure_paired_differences),
         ReportOutput('axis_balance_figure', 'comparison', F, 'axis_balance',
                      'Unseen-surfactant versus unseen-contaminant RMSE of all candidates: mean and range over '
-                     'repetitions; clipped ranges are marked with their value.', sel, figure_axis_balance),
+                     'repetitions; clipped ranges are marked with their value.', sel, figure_axis_balance, use='auxiliary'),
+
         ReportOutput('class_errors', 'comparison', T, 'class_errors',
                      'Pooled OOF errors by contaminant and surfactant class.', sel, table_class_errors),
         ReportOutput('class_errors_figure', 'comparison', F, 'class_errors',
-                     'Unseen-contaminant RMSE by contaminant class for every candidate.', sel, figure_class_errors),
+                     'Unseen-contaminant RMSE by contaminant class for every candidate.', sel, figure_class_errors, use='auxiliary'),
+
         ReportOutput('response_quintile_errors', 'comparison', T, 'response_quintile_errors',
                      'Pooled OOF errors by observed-response quintile.', sel, table_response_quintiles),
         ReportOutput('group_contributions', 'comparison', T, 'group_contributions',
@@ -1717,7 +1964,87 @@ def _outputs():
                      sel, table_ranking_summary),
         ReportOutput('ranking_figure', 'screening', F, 'within_contaminant_ranking',
                      'Within-contaminant Spearman correlation by contaminant class for both models.', sel,
-                     figure_ranking),
+                     figure_ranking, MAIN),
+
+        ReportOutput('conformal_widths', 'reliability', T, 'conformal_widths',
+                     'Grouped split-conformal half-widths per scenario and AD status at 80% and 90% nominal '
+                     'coverage.', rel, table_conformal_widths),
+        ReportOutput('conformal_coverage', 'reliability', T, 'conformal_coverage',
+                     'Empirical coverage of the conformal intervals: leave-one-group-out recalibration and the '
+                     'recorded holdout with unseen-surfactant widths.', ('selection', 'reliability', 'bundle', 'holdout'),
+                     table_conformal_coverage),
+        ReportOutput('study_effect', 'reliability', T, 'study_effect',
+                     'Between-publication share of the selected-model OOF error variance.', sel, table_study_effect),
+        ReportOutput('temperature_errors', 'reliability', T, 'temperature_errors',
+                     'Signed OOF error by recorded assay temperature and its Spearman correlation.', rel,
+                     table_temperature_errors),
+        ReportOutput('repeated_pair_spread', 'reliability', T, 'repeated_pair_spread',
+                     'Spread of active pairs repeated through counterion variants (not a noise floor).',
+                     ('characterization',), table_repeated_pair_spread, use='auxiliary'),
+
+        ReportOutput('extreme_errors', 'reliability', T, 'extreme_errors',
+                     'OOF errors of the observations flagged as extreme during curation.',
+                     ('characterization', 'selection', 'reliability'), table_extreme_errors, use='auxiliary'),
+
+        ReportOutput('testing_effort', 'screening', T, 'testing_effort_by_list',
+                     'Per ranking list: probability of testing the observed best or a top-three surfactant and '
+                     'regret after n tests in predicted or random order.', sel, table_testing_effort, use='auxiliary'),
+
+        ReportOutput('testing_effort_summary', 'screening', T, 'testing_effort_summary',
+                     'Testing effort averaged over lists, with the top-three gain over random order.', sel,
+                     table_testing_effort_summary),
+        ReportOutput('tests_needed', 'screening', T, 'tests_needed',
+                     'Smallest number of tests reaching 80% and 90% list-mean probability.', sel, table_tests_needed),
+        ReportOutput('offset_recalibration', 'screening', T, 'offset_recalibration_by_list',
+                     'Per list: error on the remaining surfactants after measuring k of them and subtracting '
+                     'their mean (or shrunken) residual.', sel, table_offset_recalibration, use='auxiliary'),
+
+        ReportOutput('offset_recalibration_summary', 'screening', T, 'offset_recalibration_summary',
+                     'Pooled RMSE before and after offset recalibration per design and k; the full-offset row is '
+                     'an in-sample comparator on all observations.', sel, table_offset_recalibration_summary),
+        ReportOutput('case_demand', 'screening', T, 'case_demand',
+                     'Idealized equilibrium surfactant mass and flushing volume for 1 t of contaminant at '
+                     '10 g/L, for each saved screening case.', ('selection', 'bundle'), table_case_demand),
+        ReportOutput('atlas_variance', 'screening', T, 'atlas_variance_decomposition',
+                     'Contaminant, surfactant and interaction shares of predicted log10(MSR) over the atlas.',
+                     ('selection', 'bundle', 'atlas'), table_atlas_variance),
+        ReportOutput('atlas_class_coverage', 'screening', T, 'atlas_class_coverage',
+                     'Atlas pairs per class combination, AD status and development observations in the cell.',
+                     ('selection', 'bundle', 'atlas'), table_atlas_class_coverage),
+        ReportOutput('additive_departure', 'screening', T, 'additive_departure',
+                     'Departure from additivity on the measured pairs: observed versus predicted residual SD '
+                     'of the same contaminant + surfactant model (descriptive, not a prediction error).',
+                     ('selection', 'bundle', 'holdout', 'atlas'), table_additive_departure),
+        ReportOutput('additive_departure_pairs', 'screening', T, 'additive_departure_pairs',
+                     'Per measured pair: observed mean and predicted log10(MSR) and both additive residuals.',
+                     ('selection', 'bundle', 'holdout', 'atlas'), table_additive_departure_pairs, use='auxiliary'),
+
+        ReportOutput('conformal_figure', 'reliability', F, 'conformal_intervals',
+                     'Grouped split-conformal 90% half-widths by AD status and empirical coverage at 80% and 90%.',
+                     ('selection', 'reliability', 'bundle', 'holdout'), figure_conformal),
+        ReportOutput('testing_effort_figure', 'screening', F, 'testing_effort',
+                     'Probability of testing an observed top-three surfactant within n tests, and RMSE after '
+                     'offset recalibration from k measured surfactants with the uncalibrated error of the same '
+                     'observations.', sel, figure_testing_effort, MAIN),
+        ReportOutput('atlas_figure', 'screening', F, 'atlas',
+                     'Predicted log10(MSR) of every contaminant x surfactant pair with measured pairs marked, and '
+                     'applicability with class-combination coverage.', ('selection', 'bundle', 'atlas'), figure_atlas,
+                     MAIN),
+        ReportOutput('case_demand_figure', 'screening', F, 'case_demand_*',
+                     'Idealized equilibrium surfactant mass and flushing volume for each saved screening case.',
+                     ('selection', 'bundle'), figure_case_demand),
+        ReportOutput('lser_comparison_figure', 'exploratory_lser', F, 'lser_comparison',
+                     'RMSE of the selected model and the exploratory LSER candidates on the development axes and the '
+                     'reserved holdout.', ('selection', 'bundle', 'holdout', 'atlas', 'exploratory_lser'),
+                     figure_lser_comparison),
+        ReportOutput('lser_comparison', 'exploratory_lser', T, 'lser_comparison',
+                     'Exploratory physics-structured LSER candidates and the selected model: development RMSE '
+                     'per axis and holdout RMSE with its source.',
+                     ('selection', 'bundle', 'holdout', 'atlas', 'exploratory_lser'), table_lser_comparison,
+                     command='msr-qspr explore-lser; msr-qspr report'),
+        ReportOutput('lser_tables', 'exploratory_lser', T, '*',
+                     'Exploratory LSER OOF predictions, summary, fitted coefficients and holdout tables.',
+                     ('selection', 'bundle', 'atlas', 'exploratory_lser'), use='auxiliary', command='msr-qspr explore-lser'),
         ReportOutput('screening_cases', 'screening', F, 'case_*',
                      'Predicted MSR and WSR with applicability for each saved screening case; WSR uses the '
                      'molecular weights of the full supplied structures.', ('selection', 'bundle'),
@@ -1738,8 +2065,40 @@ def _source_files(outputs, names):
     return files
 
 
+REQUIRED_USES = ('main', 'supplement')   # required to reproduce the article; 'auxiliary' is optional
+REQUIRED_CASE_FIGURES = {
+    'screening_cases': 'case_phenanthrene',
+    'case_demand_figure': 'case_demand_phenanthrene',
+}
+
+
+def required_outputs(entries):
+    """Report which main and supplementary outputs, including the phenanthrene case figures, are built."""
+    def built(entry):
+        case = REQUIRED_CASE_FIGURES.get(entry['key'])
+        return entry['status'] == 'built' and (
+            case is None or any(Path(p).stem == case for p in entry.get('files', [])))
+    required = [e for e in entries if e.get('use') in REQUIRED_USES]
+    incomplete = [e['key'] for e in required if not built(e)]
+    return {'required': len(required), 'built': len(required) - len(incomplete),
+            'complete': not incomplete, 'incomplete': incomplete}
+
+
+def report_status(entries, required, stages=None):
+    """State of one report run: failed, partial (selected stages), complete or incomplete."""
+    if any(e['status'] in ('invalid', 'error') for e in entries):
+        return 'failed'
+    if stages:
+        return 'partial'
+    return 'complete' if required['complete'] else 'incomplete'
+
+
 def build_report(root=None, *, stages=None, log=None):
-    """Build every output whose required stage outputs verify, and update INDEX.md / index.json."""
+    """Build every output whose required stage outputs verify, and update INDEX.md / index.json.
+
+    The result states whether the run is complete (every main and supplementary output built),
+    incomplete, failed (an output is invalid or could not be built) or partial (selected stages).
+    """
     from msr_qspr.plotting import save_figure
     outputs = VerifiedOutputs(root)
     data, root = ReportData(outputs), outputs.root
@@ -1769,6 +2128,7 @@ def build_report(root=None, *, stages=None, log=None):
                     figures = result if isinstance(result, dict) else {output.name: result}
                     paths = [p for name, figure in figures.items() for p in save_figure(figure, folder, name)]
             entry.update(status='built', files=[str(p.relative_to(root)) for p in paths],
+                         file_sha256={str(p.relative_to(root)): artifacts.file_sha256(p) for p in paths},
                          sources={str(p.relative_to(root)): artifacts.file_sha256(p)
                                   for p in sorted(map(Path, sources.values())) if p.is_relative_to(root)})
             if 'y_randomization' in output.requires and (outputs.directory('y_randomization') / 'selected_model.json').is_file():
@@ -1784,26 +2144,50 @@ def build_report(root=None, *, stages=None, log=None):
             log(f"{output.stage:>16}  {output.key:<30} {entry['status']}"
                 + (f" - {entry['reason']}" if 'reason' in entry else ''))
         entries.append(entry)
-    _write_index(root, entries)
+    indexed = _write_index(root, entries, stages)
+    required = required_outputs(indexed)
+    status = report_status(entries, required, stages)
+    if log:
+        log(_status_line(status, required, entries, stages))
     try:
         configuration = outputs.selected_configuration
     except (MissingArtifact, InvalidArtifact):
         configuration = None
-    return {'artifacts': str(root), 'selected_configuration': configuration, **counts,
-            'index': str(root / 'INDEX.md'), 'outputs': entries}
+    result = {'artifacts': str(root), 'selected_configuration': configuration, **counts,
+              'index': str(root / 'INDEX.md'), 'status': status, 'required_outputs': required,
+              'outputs': entries}
+    return result
 
 
-def _write_index(root, entries):
+def _status_line(status, required, entries, stages=None):
+    counts = f"{required['built']} of {required['required']} required outputs built"
+    if status == 'failed':
+        bad = [e['key'] for e in entries if e['status'] in ('invalid', 'error')]
+        return f"Report failed: invalid or unbuildable outputs: {', '.join(bad)}."
+    if status == 'partial':
+        return (f"Partial report (stages: {', '.join(stages)}); not a full reproduction check. "
+                f"Index: {counts}.")
+    if status == 'complete':
+        return f"Report complete: {counts}."
+    return f"Report incomplete: {counts}; missing: {', '.join(required['incomplete'])}."
+
+
+def _write_index(root, entries, stages=None):
     path = root / 'index.json'
     known = {e['key']: e for e in json.loads(path.read_text()).get('outputs', [])} if path.is_file() else {}
     known.update({e['key']: e for e in entries})
     registered = {o.key for o in REPORT_OUTPUTS}
     ordered = [known[o.key] for o in REPORT_OUTPUTS if o.key in known]
     path.write_text(json.dumps({'format_version': 1, 'outputs': ordered}, indent=2) + '\n')
+    required = required_outputs(ordered)
+    status = report_status(entries, required, stages)
     lines = ['# Artifact index', '',
              'Written by `msr-qspr report`. Each output lists the stage files it was built from; '
-             'their SHA-256 checksums are in `index.json`.']
-    for use, heading in (('main', 'Main outputs'), ('supplement', 'Supplementary outputs')):
+             'their SHA-256 checksums, and those of the written files, are in `index.json`. Main and '
+             'supplementary outputs are required to reproduce the article; auxiliary outputs are '
+             'optional detail.', '', _status_line(status, required, entries, stages)]
+    for use, heading in (('main', 'Main outputs'), ('supplement', 'Supplementary outputs'),
+                         ('auxiliary', 'Auxiliary outputs')):
         lines += ['', f'## {heading}', '', '| Output | Stage | Status | Files | Built from | Command |',
                   '|---|---|---|---|---|---|']
         for entry in (e for e in ordered if e.get('use', 'supplement') == use and e['key'] in registered):
@@ -1816,3 +2200,4 @@ def _write_index(root, entries):
             lines.append(f"| {entry['description']} | {entry['stage']} | {entry['status']} | {shown or '—'} "
                          f"| {built or '—'} | `{entry['command']}` |")
     (root / 'INDEX.md').write_text('\n'.join(lines) + '\n')
+    return ordered

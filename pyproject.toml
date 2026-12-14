@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "msr-qspr"
-version = "1.0.0"
+version = "1.1.0"
 description = "Grouped, leakage-safe QSPR modeling of molar solubilization ratios for surfactant screening"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -17,6 +17,10 @@ authors = [
 ]
 keywords = ["QSPR", "molar solubilization ratio", "surfactant", "aquifer remediation", "machine learning"]
 dynamic = ["dependencies"]
+
+[project.optional-dependencies]
+# Exploratory LSER candidates (msr-qspr explore-lser); not needed for prediction, screening or reporting.
+lser = ["torch==2.15.0"]
 
 [project.scripts]
 msr-qspr = "msr_qspr.__main__:cli"
